@@ -1,0 +1,108 @@
+PAPER STATISTICS — Copy these numbers into your paper
+============================================================
+
+DATASET
+-------
+Total users         : 909
+Total posts         : 419,186
+Depressed users     : 102 (11.2%)
+Control users       : 807 (88.8%)
+Avg posts/user      : 461.2
+Avg posts/depressed : 690.1
+Avg posts/control   : 432.2
+Train/test split    : 80/20 stratified
+Training users      : 727 (82 depressed)
+Test users          : 182 (20 depressed)
+
+MODEL RESULTS
+-------------
+
+Random Forest:
+  Accuracy  : 0.9396
+  Precision : 1.0000
+  Recall    : 0.4500
+  F1        : 0.6207
+  ROC-AUC   : 0.9900
+  Avg Prec  : 0.9439
+  CM: TN=162 FP=0 FN=11 TP=9
+  Depressed found: 9/20
+
+XGBoost:
+  Accuracy  : 0.9835
+  Precision : 0.8696
+  Recall    : 1.0000
+  F1        : 0.9302
+  ROC-AUC   : 0.9975
+  Avg Prec  : 0.9767
+  CM: TN=159 FP=3 FN=0 TP=20
+  Depressed found: 20/20
+
+LightGBM:
+  Accuracy  : 0.9835
+  Precision : 0.9474
+  Recall    : 0.9000
+  F1        : 0.9231
+  ROC-AUC   : 0.9960
+  Avg Prec  : 0.9600
+  CM: TN=161 FP=1 FN=2 TP=18
+  Depressed found: 18/20
+
+Ensemble:
+  Accuracy  : 0.9890
+  Precision : 0.9500
+  Recall    : 0.9500
+  F1        : 0.9500
+  ROC-AUC   : 0.9981
+  Avg Prec  : 0.9846
+  CM: TN=161 FP=1 FN=1 TP=19
+  Depressed found: 19/20
+
+
+CLASSIFICATION REPORTS
+----------------------
+
+--- Random Forest ---
+              precision    recall  f1-score   support
+
+     Control       0.94      1.00      0.97       162
+   Depressed       1.00      0.45      0.62        20
+
+    accuracy                           0.94       182
+   macro avg       0.97      0.72      0.79       182
+weighted avg       0.94      0.94      0.93       182
+
+--- XGBoost ---
+              precision    recall  f1-score   support
+
+     Control       1.00      0.98      0.99       162
+   Depressed       0.87      1.00      0.93        20
+
+    accuracy                           0.98       182
+   macro avg       0.93      0.99      0.96       182
+weighted avg       0.99      0.98      0.98       182
+
+--- LightGBM ---
+              precision    recall  f1-score   support
+
+     Control       0.99      0.99      0.99       162
+   Depressed       0.95      0.90      0.92        20
+
+    accuracy                           0.98       182
+   macro avg       0.97      0.95      0.96       182
+weighted avg       0.98      0.98      0.98       182
+
+--- Ensemble ---
+              precision    recall  f1-score   support
+
+     Control       0.99      0.99      0.99       162
+   Depressed       0.95      0.95      0.95        20
+
+    accuracy                           0.99       182
+   macro avg       0.97      0.97      0.97       182
+weighted avg       0.99      0.99      0.99       182
+
+
+SENTIMENT STATISTICS
+--------------------
+Control   mean compound : 0.1686 ± 0.1632
+Depressed mean compound : 0.1545 ± 0.1530

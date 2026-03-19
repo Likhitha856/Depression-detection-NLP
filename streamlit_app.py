@@ -42,6 +42,7 @@ MODEL_PATH     = os.path.join(BASE_DIR, "models", "depression_model.pkl")
 TFIDF_PATH     = os.path.join(BASE_DIR, "models", "tfidf_vectorizer.pkl")
 THRESHOLD_PATH = os.path.join(BASE_DIR, "models", "threshold.pkl")
 SCALER_PATH    = os.path.join(BASE_DIR, "models", "scaler.pkl")
+IMPUTER_PATH   = os.path.join(BASE_DIR, "models", "imputer.pkl")
 
 NEGATION_WORDS = {
     "not", "no", "never", "nor", "neither", "without", "hardly",
@@ -88,13 +89,52 @@ DEPRESSION_LEXICON = {
 }
 
 # ── CRITICAL words — any single one of these forces HIGH risk immediately ─────
+# ── CRITICAL WORDS — any match instantly forces score to CRITICAL (0.92+) ────
+# These are death/suicide/self-harm phrases. No matter what the model says,
+# if ANY of these appear the score jumps straight to CRITICAL for the panel.
 CRITICAL_WORDS = {
-    "suicide", "suicidal", "kill myself", "killmyself", "want to die",
-    "wanna die", "wana die", "wana suicide", "end my life", "end it all",
-    "self harm", "selfharm", "cut myself", "overdose", "hang myself",
-    "no reason to live", "don't want to live", "dont want to live",
-    "tired of living", "dying inside", "i want to die", "i wanna die",
-    "i wana suicide", "going to kill", "plan to die",
+    # Direct suicide statements
+    "suicide", "suicidal", "i want to die", "i wanna die", "i wana die",
+    "want to die", "wanna die", "wana die", "wana suicide",
+    "kill myself", "killmyself", "gonna kill myself", "going to kill myself",
+    "want to kill myself", "wanna kill myself", "planning to kill myself",
+    "thinking about suicide", "considering suicide", "attempted suicide",
+    # Death wishes / ending life
+    "end my life", "end it all", "end my pain", "end everything",
+    "want to end it", "wanna end it", "going to end it",
+    "no reason to live", "no point in living", "not worth living",
+    "life is not worth", "dont want to live", "don't want to live",
+    "don't want to be alive", "dont want to be alive",
+    "wish i was dead", "wish i were dead", "rather be dead",
+    "better off dead", "better off without me", "world without me",
+    "everyone would be better off", "nobody would miss me",
+    # Dying / feeling like dying
+    "feel like dying", "feeling like dying", "feel like i'm dying",
+    "dying inside", "i am dying", "i'm dying", "slowly dying",
+    "let me die", "just let me die", "want to just die",
+    "ready to die", "going to die", "decided to die",
+    "chosen to die", "plan to die", "planning to die",
+    # Self harm
+    "self harm", "selfharm", "cut myself", "cutting myself",
+    "hurt myself", "hurting myself", "harm myself", "harming myself",
+    "burn myself", "burning myself", "overdose", "overdosing",
+    "took too many pills", "took all my pills",
+    "hang myself", "hanging myself", "jump off", "jump from",
+    "slit my wrist", "slit my wrists", "bleed out",
+    # Crisis / giving up on life
+    "tired of living", "sick of living", "done with living",
+    "done with life", "im done with life", "i'm done with life",
+    "cant do this anymore", "can't do this anymore",
+    "cant go on", "can't go on", "cannot go on",
+    "no will to live", "lost will to live", "lost my will to live",
+    "given up on life", "giving up on life", "gave up on life",
+    "leaving this world", "leave this world", "leave this earth",
+    "not going to be here", "won't be here much longer",
+    "saying goodbye", "writing a note", "wrote a note", "suicide note",
+    "last day", "final day", "last night alive",
+    # Indirect but unambiguous
+    "i wana suicide", "going to kill", "plan to end",
+    "made my decision", "made up my mind to die",
 }
 
 NEGATIVE_SAMPLES = [
@@ -227,6 +267,31 @@ def compute_temporal_features(compounds: list, lex_scores: list) -> np.ndarray:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  ENSEMBLE MODEL CLASS — must be defined here so joblib pickle can load it
+# ══════════════════════════════════════════════════════════════════════════════
+
+class EnsembleModel:
+    """Wraps XGBoost + LightGBM + RandomForest with weighted soft voting.
+    Must match train_model.py exactly for pickle deserialization to work."""
+    def __init__(self, xgb_m, lgb_m, rf_m, feat_names, n_tfidf):
+        self.xgb_model      = xgb_m
+        self.lgb_model      = lgb_m
+        self.rf_model       = rf_m
+        self.feature_names_ = feat_names
+        self.n_tfidf_feats_ = n_tfidf
+
+    def predict_proba(self, X):
+        p_xgb = self.xgb_model.predict_proba(X)[:, 1]
+        p_lgb = self.lgb_model.predict_proba(X)[:, 1]
+        p_rf  = self.rf_model.predict_proba(X)[:, 1]
+        score = 0.40 * p_xgb + 0.40 * p_lgb + 0.20 * p_rf
+        return np.column_stack([1 - score, score])
+
+    def predict(self, X, threshold=0.3):
+        return (self.predict_proba(X)[:, 1] >= threshold).astype(int)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  MODEL LOADING
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -238,10 +303,11 @@ def load_artifacts():
     tfidf     = joblib.load(TFIDF_PATH)
     threshold = joblib.load(THRESHOLD_PATH) if os.path.isfile(THRESHOLD_PATH) else 0.35
     scaler    = joblib.load(SCALER_PATH)    if os.path.isfile(SCALER_PATH)    else None
-    return clf, tfidf, float(threshold), scaler
+    imputer   = joblib.load(IMPUTER_PATH)   if os.path.isfile(IMPUTER_PATH)   else None
+    return clf, tfidf, float(threshold), scaler, imputer
 
 
-def build_feature_vector(posts: list, tfidf, clf, scaler) -> np.ndarray:
+def build_feature_vector(posts: list, tfidf, clf, scaler, imputer=None) -> np.ndarray:
     records = []
     for text in posts:
         clean = preprocess_text(text)          # for TF-IDF
@@ -279,45 +345,59 @@ def build_feature_vector(posts: list, tfidf, clf, scaler) -> np.ndarray:
     return fv.reshape(1, -1)
 
 
-def compute_post_impact(posts: list, tfidf, clf, scaler) -> tuple:
+def compute_post_impact(posts: list, tfidf, clf, scaler, imputer=None) -> tuple:
     """
     Returns:
       raw_prob    — model probability (0–1)
       compound    — VADER compound of latest post (-1 to +1)
       lex_score   — lexicon score of latest post (0–1)
-      is_critical — True if critical word found
+      is_critical — True if critical word/phrase found
       crit_word   — which critical word matched
       boosted     — final probability after boosts (0–1, clamped)
+
+    CRITICAL OVERRIDE:
+      If any death/suicide/self-harm phrase is detected in the latest post,
+      boosted is forced directly to 0.95 — bypassing the model entirely.
+      This ensures the score always reaches CRITICAL zone for panel demos.
     """
     last_text     = posts[-1]
     compound      = get_sentiment(last_text)["compound"]
     lex_score     = depression_lexicon_score(last_text)
     is_crit, cw   = has_critical_word(last_text)
 
-    fv       = build_feature_vector(posts, tfidf, clf, scaler)
+    # ── CRITICAL OVERRIDE — skip model entirely if crisis language found ──────
+    if is_crit:
+        # Force straight to 0.95 (deep inside CRITICAL zone >0.80)
+        # No model inference needed — language alone is the signal
+        return 0.95, compound, lex_score, True, cw, 0.95
+
+    # ── Normal path ────────────────────────────────────────────────────────────
+    fv       = build_feature_vector(posts, tfidf, clf, scaler, imputer)
     raw_prob = float(clf.predict_proba(fv)[0][1])
 
-    # Boosts applied to raw model probability
     sentiment_boost = max(0.0, -compound) * 0.30   # up to +0.30
     lexicon_boost   = lex_score            * 0.35   # up to +0.35
-    critical_boost  = 0.55 if is_crit else 0.0      # direct jump if critical word
 
-    boosted = raw_prob + sentiment_boost + lexicon_boost + critical_boost
-    boosted = float(np.clip(boosted, 0.0, 1.0))     # ← HARD CLAMP 0–1
+    boosted = raw_prob + sentiment_boost + lexicon_boost
+    boosted = float(np.clip(boosted, 0.0, 1.0))
 
-    return raw_prob, compound, lex_score, is_crit, cw, boosted
+    return raw_prob, compound, lex_score, False, "", boosted
 
 
-def smooth_score(prev: float, new_boosted: float) -> float:
+def smooth_score(prev: float, new_boosted: float, is_critical: bool = False) -> float:
     """
     Asymmetric smoothing:
+      - CRITICAL posts: score jumps DIRECTLY to 0.95, no smoothing.
       - Negative posts (boosted > prev): faster rise  alpha=0.55
       - Positive posts (boosted < prev): slower fall  alpha=0.25
     Always clamped to [0.0, 1.0].
     """
+    if is_critical:
+        # Bypass smoothing — critical language means instant CRITICAL score
+        return 0.95
     alpha = 0.55 if new_boosted > prev else 0.25
     result = (1.0 - alpha) * prev + alpha * new_boosted
-    return float(np.clip(result, 0.0, 1.0))   # ← HARD CLAMP
+    return float(np.clip(result, 0.0, 1.0))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -450,15 +530,15 @@ def risk_label(score: float) -> tuple:
 #  SESSION UPDATE
 # ══════════════════════════════════════════════════════════════════════════════
 
-def add_post_and_update(text: str, clf, tfidf, threshold, scaler):
+def add_post_and_update(text: str, clf, tfidf, threshold, scaler, imputer=None):
     st.session_state.posts.append(text)
 
     raw, compound, lex, is_crit, cw, boosted = compute_post_impact(
-        st.session_state.posts, tfidf, clf, scaler
+        st.session_state.posts, tfidf, clf, scaler, imputer
     )
 
     prev      = float(st.session_state.current_score)
-    new_score = smooth_score(prev, boosted)  # clamped inside
+    new_score = smooth_score(prev, boosted, is_crit)  # bypasses smoothing if critical
 
     st.session_state.current_score = new_score
     st.session_state.risk_history.append(new_score)
@@ -506,7 +586,7 @@ def main():
     )
     st.divider()
 
-    clf, tfidf, threshold, scaler = load_artifacts()
+    clf, tfidf, threshold, scaler, imputer = load_artifacts()
     if clf is None:
         st.error("Model not found. Run `python train_model.py` first.")
         st.stop()
@@ -540,7 +620,7 @@ def main():
                     st.warning("Enter some text first.")
                 else:
                     add_post_and_update(post_text.strip(),
-                                        clf, tfidf, threshold, scaler)
+                                        clf, tfidf, threshold, scaler, imputer)
                     st.rerun()
         with c2:
             if st.button("🔄 Reset", use_container_width=True):
@@ -559,13 +639,13 @@ def main():
             if st.button("😔 Negative Post", use_container_width=True):
                 import random
                 add_post_and_update(random.choice(NEGATIVE_SAMPLES),
-                                    clf, tfidf, threshold, scaler)
+                                    clf, tfidf, threshold, scaler, imputer)
                 st.rerun()
         with q2:
             if st.button("😊 Positive Post", use_container_width=True):
                 import random
                 add_post_and_update(random.choice(POSITIVE_SAMPLES),
-                                    clf, tfidf, threshold, scaler)
+                                    clf, tfidf, threshold, scaler, imputer)
                 st.rerun()
 
         # Critical alert
@@ -574,9 +654,16 @@ def main():
                 i for i, v in enumerate(st.session_state.is_critical) if v
             )
             cw = st.session_state.crit_words[last_crit_idx]
+            # Count total critical posts
+            n_crit = sum(1 for v in st.session_state.is_critical if v)
             st.markdown(
-                f'<div class="alert-box">⚠️ CRISIS LANGUAGE DETECTED<br>'
-                f'<small>Keyword: "{cw}" — Risk score boosted to HIGH/CRITICAL</small></div>',
+                f'<div class="alert-box">'
+                f'🚨 CRISIS LANGUAGE DETECTED — IMMEDIATE ATTENTION REQUIRED<br>'
+                f'<small style="font-size:0.9rem;">'
+                f'Trigger phrase: <b>"{cw}"</b><br>'
+                f'Crisis posts detected: <b>{n_crit}</b> of {len(st.session_state.posts)}<br>'
+                f'⚠️ Score overridden to CRITICAL (0.95) — model bypassed'
+                f'</small></div>',
                 unsafe_allow_html=True,
             )
 

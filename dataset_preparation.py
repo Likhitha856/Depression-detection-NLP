@@ -1,20 +1,38 @@
 """
-dataset_preparation.py  — updated for actual eRisk JSON structure
+dataset_preparation.py
+======================
+eRisk Reddit Depression Dataset — Preparation Script
 
-Each JSON file is a LIST of conversation objects:
-  [
-    {
-      "submission": { "user_id": "subject_0BFIcEh", "target": true,
-                      "title": "...", "body": "...", "created_utc": "..." },
-      "comments":   [
-          { "user_id": "subject_xpUvUT4", "target": false, "body": "..." },
-          { "user_id": "subject_0BFIcEh", "target": true,  "body": "..." },
-      ]
-    },
-    ...
-  ]
+JSON structure per user file:
+[
+  {
+    "submissionId": "abc123",
+    "author": "subject_0BFIcEh",          ← the poster
+    "date": "2024-10-17T08:52:17",
+    "body": "...",
+    "title": "...",
+    "number": 0,
+    "targetSubject": "subject_0BFIcEh",   ← who we are classifying
+    "comments": [
+      {
+        "commentId": "...",
+        "author": "subject_xpUvUT4",
+        "date": "...",
+        "body": "...",
+        "parent": "abc123"
+      },
+      ...
+    ]
+  },
+  ...
+]
 
-Only posts/comments where  target == True  are extracted.
+Rules:
+  • Extract submission text if  author == targetSubject
+  • Extract comment text      if  author == targetSubject
+  • Skip [deleted] and [removed] text
+  • Combine title + body for submissions; body only for comments
+  • user_id  =  targetSubject of the file  (from labels filename or inside JSON)
 """
 
 import os
@@ -29,12 +47,19 @@ LABELS_FILE = os.path.join(BASE_DIR, "data", "erisk_dataset",
                            "shuffled_ground_truth_labels.txt")
 OUTPUT_CSV  = os.path.join(BASE_DIR, "prepared_dataset.csv")
 
+# Texts that mean "no content" in Reddit exports
+EMPTY_MARKERS = {"[deleted]", "[removed]", ""}
 
-# ══════════════════════════════════════════════════════════════════════════════
-def load_labels(labels_path: str) -> dict:
-    """Return {user_id_str -> int_label}. Supports comma and space separators."""
+
+def load_labels(path: str) -> dict:
+    """
+    Parse the labels file. Handles:
+      subject_001 0
+      subject_001,0
+    Returns {user_id -> int_label}
+    """
     labels = {}
-    with open(labels_path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -43,7 +68,7 @@ def load_labels(labels_path: str) -> dict:
             if len(parts) < 2:
                 continue
             uid, lbl = parts[0].strip(), parts[1].strip()
-            if uid.lower() in ("user_id", "subject", "id"):
+            if uid.lower() in ("user_id", "subject", "id", "author"):
                 continue
             try:
                 labels[uid] = int(lbl)
@@ -52,98 +77,98 @@ def load_labels(labels_path: str) -> dict:
     return labels
 
 
-def _post_to_record(post: dict) -> dict | None:
-    """
-    Convert a single submission or comment dict to a record dict.
-    Returns None if target != True or text is empty.
-    """
-    # ── target filter ──────────────────────────────────────────────────────
-    target_val = post.get("target", post.get("TARGET", None))
-    if target_val is None:
-        return None
-    if isinstance(target_val, str):
-        target_val = target_val.strip().lower() == "true"
-    if not bool(target_val):
-        return None
-
-    # ── user id ────────────────────────────────────────────────────────────
-    user_id = post.get("user_id", "unknown")
-
-    # ── text  (title + body for submissions; body for comments) ────────────
-    title = post.get("title", "") or ""
-    body  = (post.get("body", "")
-             or post.get("selftext", "")
-             or post.get("text", "")) or ""
-    text  = f"{title} {body}".strip()
-    if not text:
-        return None
-
-    # ── timestamp ──────────────────────────────────────────────────────────
-    ts = (post.get("created_utc")
-          or post.get("date")
-          or post.get("timestamp")
-          or 0)
-
-    return {"user_id": user_id, "timestamp": ts, "text": text}
+def clean_text(text) -> str:
+    """Return stripped text, or '' if it is a deletion marker or not a string."""
+    if not isinstance(text, str):
+        return ""
+    text = text.strip()
+    if text in EMPTY_MARKERS:
+        return ""
+    return text
 
 
 def extract_posts_from_json(filepath: str) -> list[dict]:
     """
-    Open one subject JSON and return all target=True post records.
-    Handles the real eRisk structure: a list of conversation objects,
-    each with a 'submission' dict and a 'comments' list.
+    Parse one user JSON file and return a list of records:
+      { user_id, timestamp, text }
+    Only posts where  author == targetSubject  are kept.
     """
     try:
         with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        print(f"  [WARN] Could not read {os.path.basename(filepath)}: {e}")
+        print(f"  [WARN] Cannot read {os.path.basename(filepath)}: {e}")
         return []
 
-    # Normalise to a list of conversation objects
-    if isinstance(data, dict):
-        # Maybe it's a single conversation, or has a wrapper key
-        for key in ("posts", "WRITING", "data", "conversations"):
-            if key in data and isinstance(data[key], list):
-                data = data[key]
-                break
-        else:
-            data = [data]   # treat whole dict as one conversation
-    elif not isinstance(data, list):
-        return []
+    # Top level must be a list of submission objects
+    if not isinstance(data, list):
+        data = [data]
 
     records = []
-    for conversation in data:
-        if not isinstance(conversation, dict):
+
+    for submission in data:
+        if not isinstance(submission, dict):
             continue
 
-        # submission
-        submission = conversation.get("submission")
-        if isinstance(submission, dict):
-            rec = _post_to_record(submission)
-            if rec:
-                records.append(rec)
+        # ── Identify the target subject for this file ──────────────────────
+        target_subject = (submission.get("targetSubject")
+                          or submission.get("target_subject")
+                          or submission.get("author")      # fallback
+                          or "")
+        target_subject = target_subject.strip()
 
-        # comments
-        for comment in conversation.get("comments", []):
-            if isinstance(comment, dict):
-                rec = _post_to_record(comment)
-                if rec:
-                    records.append(rec)
+        # ── Process the submission itself ──────────────────────────────────
+        sub_author = clean_text(submission.get("author", ""))
+        if sub_author == target_subject:
+            title   = clean_text(submission.get("title", ""))
+            body    = clean_text(submission.get("body", ""))
+            text    = f"{title} {body}".strip()
+            ts      = submission.get("date", submission.get("created_utc", 0))
+
+            if text:
+                records.append({
+                    "user_id":   target_subject,
+                    "timestamp": ts,
+                    "text":      text,
+                })
+
+        # ── Process comments inside this submission ────────────────────────
+        comments = submission.get("comments", [])
+        if not isinstance(comments, list):
+            continue
+
+        for comment in comments:
+            if not isinstance(comment, dict):
+                continue
+
+            com_author = clean_text(comment.get("author", ""))
+            if com_author != target_subject:
+                continue          # not our user
+
+            body = clean_text(comment.get("body", ""))
+            if not body:
+                continue
+
+            ts = comment.get("date", comment.get("created_utc", 0))
+            records.append({
+                "user_id":   target_subject,
+                "timestamp": ts,
+                "text":      body,
+            })
 
     return records
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 def main():
     print("=" * 60)
     print("eRisk Dataset Preparation")
     print("=" * 60)
 
+    # ── Validate paths ─────────────────────────────────────────────────────────
     if not os.path.isdir(DATA_DIR):
         raise FileNotFoundError(
-            f"Dataset folder not found:\n  {DATA_DIR}\n"
-            "Place your eRisk JSON files inside  data/erisk_dataset/all_combined/"
+            f"JSON folder not found:\n  {DATA_DIR}\n"
+            "Place all subject JSON files inside  data/erisk_dataset/all_combined/"
         )
     if not os.path.isfile(LABELS_FILE):
         raise FileNotFoundError(
@@ -151,16 +176,16 @@ def main():
         )
 
     # ── Load labels ────────────────────────────────────────────────────────────
-    print(f"\nLoading labels from:\n  {LABELS_FILE}")
+    print(f"\nLoading labels …")
     labels = load_labels(LABELS_FILE)
-    print(f"  → {len(labels)} labelled users found.")
+    print(f"  → {len(labels)} labelled users.")
 
     # ── Process JSON files ─────────────────────────────────────────────────────
-    json_files = sorted(f for f in os.listdir(DATA_DIR) if f.endswith(".json"))
+    json_files  = sorted(f for f in os.listdir(DATA_DIR) if f.endswith(".json"))
     print(f"\nProcessing {len(json_files)} JSON files …")
 
-    all_records  = []
-    empty_files  = []
+    all_records = []
+    empty_files = []
 
     for fname in tqdm(json_files, unit="file"):
         fpath   = os.path.join(DATA_DIR, fname)
@@ -170,52 +195,58 @@ def main():
         all_records.extend(records)
 
     if empty_files:
-        print(f"\n  [INFO] {len(empty_files)} files had no target=True posts "
+        print(f"\n  [INFO] {len(empty_files)} files had no extractable posts "
               f"(first 3: {empty_files[:3]})")
 
+    # ── Diagnostics if nothing extracted ──────────────────────────────────────
     if not all_records:
-        # Diagnostic peek
         if json_files:
             first = os.path.join(DATA_DIR, json_files[0])
             try:
                 with open(first, "r", encoding="utf-8") as f:
                     sample = json.load(f)
-                hint = f"Top-level type: {type(sample).__name__}"
                 if isinstance(sample, list) and sample:
-                    hint += f" | First item keys: {list(sample[0].keys()) if isinstance(sample[0], dict) else type(sample[0]).__name__}"
-                elif isinstance(sample, dict):
-                    hint += f" | Keys: {list(sample.keys())}"
+                    s0 = sample[0]
+                    print(f"\nDiagnostic — first submission keys: {list(s0.keys())}")
+                    print(f"  author       : {s0.get('author')}")
+                    print(f"  targetSubject: {s0.get('targetSubject')}")
+                    coms = s0.get("comments", [])
+                    if coms:
+                        print(f"  comment[0] keys: {list(coms[0].keys())}")
             except Exception as e:
-                hint = str(e)
-            print(f"\nDiagnostic ({json_files[0]}): {hint}")
-
+                print(f"  Could not inspect: {e}")
         raise ValueError(
-            "No posts were extracted.\n"
-            "Check that your JSON files contain 'submission'/'comments' keys\n"
-            "and that at least some entries have  target: true."
+            "No posts extracted. The JSON field names may differ from expected.\n"
+            "See the diagnostic output above and adjust extract_posts_from_json()."
         )
 
     df = pd.DataFrame(all_records)
-    print(f"\n  → {len(df)} posts extracted from {df['user_id'].nunique()} unique users.")
+    print(f"\n  → {len(df)} posts from {df['user_id'].nunique()} unique users.")
 
-    # ── Merge labels ───────────────────────────────────────────────────────────
+    # ── Merge with labels ──────────────────────────────────────────────────────
     df["label"] = df["user_id"].map(labels)
     before = len(df)
     df.dropna(subset=["label"], inplace=True)
     df["label"] = df["label"].astype(int)
-    after = len(df)
-    print(f"  → {before - after} posts dropped (user_id not in labels file).")
-    print(f"  → {after} posts kept for {df['user_id'].nunique()} labelled users.")
+    after  = len(df)
+    dropped_users = df["user_id"].nunique()
 
+    print(f"  → {before - after} posts dropped (user_id not in labels).")
+    print(f"  → {after} posts kept for {dropped_users} labelled users.")
+
+    # If nothing matched, show sample IDs from both sides
     if after == 0:
-        sample_ids      = df["user_id"].unique()[:5].tolist() if len(df) else all_records[:3]
-        sample_label_ids = list(labels.keys())[:5]
+        extracted_ids  = list({r["user_id"] for r in all_records})[:5]
+        label_ids      = list(labels.keys())[:5]
         raise ValueError(
-            "All posts dropped — user_ids in JSON don't match labels file.\n"
-            f"  JSON user_ids  (sample): {sample_ids}\n"
-            f"  Labels user_ids (sample): {sample_label_ids}\n"
-            "Make sure the user_id field format is identical in both."
+            "All posts dropped — user_ids don't match the labels file.\n"
+            f"  Extracted IDs (sample) : {extracted_ids}\n"
+            f"  Labels file IDs (sample): {label_ids}\n"
+            "Check that 'targetSubject' in JSON matches the user_id in the labels file."
         )
+
+    # ── Clean text column (remove NaN) ────────────────────────────────────────
+    df["text"] = df["text"].fillna("").astype(str)
 
     # ── Sort and save ──────────────────────────────────────────────────────────
     df.sort_values(["user_id", "timestamp"], inplace=True)
@@ -223,11 +254,12 @@ def main():
     df[["user_id", "timestamp", "text", "label"]].to_csv(OUTPUT_CSV, index=False)
     print(f"\n✓ Saved  →  {OUTPUT_CSV}")
 
+    # ── Summary ────────────────────────────────────────────────────────────────
     dist = df.drop_duplicates("user_id")["label"].value_counts().to_dict()
     print(f"\nClass distribution (users):")
     print(f"  Control (0)   : {dist.get(0, 0)}")
     print(f"  Depressed (1) : {dist.get(1, 0)}")
-    print(f"  Avg posts/user: {len(df)/df['user_id'].nunique():.1f}")
+    print(f"  Avg posts/user: {len(df) / df['user_id'].nunique():.1f}")
     print("\nDataset preparation complete ✓")
 
 
